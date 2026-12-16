@@ -41,3 +41,4 @@ Thumbs.db
 
 # API Keys & Secrets
 .env
+.streamlit/secrets.toml

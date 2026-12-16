@@ -39,6 +39,7 @@ def sanitize_error_message(err: Any, max_len: int = 160) -> str:
     msg = re.sub(r'(?i)(api[_-]?key|key|token)\s*[:=]\s*[^\s&\'"\}]+', r'\1=[REDACTED]', msg)
     msg = re.sub(r'(?i)Bearer\s+[A-Za-z0-9\-._~+/]+=*', 'Bearer [REDACTED]', msg)
     msg = re.sub(r'[A-Za-z]:\\[^\s\'"<>]+', '[LOCAL_PATH]', msg)
+    msg = re.sub(r'/(?:mount|home|app|tmp|var|usr)/[^\s\'"<>]+', '[SERVER_PATH]', msg)
     msg = re.sub(r'\s+', ' ', msg).strip()
     if len(msg) > max_len:
         msg = msg[:max_len] + "..."

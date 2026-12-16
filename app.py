@@ -24,6 +24,7 @@ if os.path.exists(env_file):
 
 import streamlit as st
 import pandas as pd
+import gc
 import html
 import json
 import time
@@ -250,18 +251,24 @@ with st.sidebar:
     st.markdown("### ⚙️ 시스템 설정")
     st.caption(f"초등학교 교사용 스마트 AI 평가 관리실 ({APP_VERSION})")
     
-    # Gemini API Key (.env 키는 서버 메모리에만 유지하고 브라우저 입력란에 평문 노출하지 않음)
-    _env_api_key = os.getenv("GEMINI_API_KEY", "").strip()
+    # Gemini API Key (.env 또는 Streamlit Secrets 키는 서버 메모리에만 유지하고 브라우저 입력란에 평문 노출하지 않음)
+    _secret_api_key = ""
+    try:
+        if "GEMINI_API_KEY" in st.secrets:
+            _secret_api_key = str(st.secrets["GEMINI_API_KEY"]).strip()
+    except Exception:
+        _secret_api_key = ""
+    _env_api_key = os.getenv("GEMINI_API_KEY", "").strip() or _secret_api_key
     _custom_gemini_key = st.text_input(
         "🔑 Gemini API Key",
         value="",
         type="password",
-        placeholder="기본 API 키(.env) 적용됨 — 변경 시에만 입력" if _env_api_key else "Google Gemini API 키를 입력하세요",
-        help="서버의 .env API 키는 브라우저로 전송되지 않고 안전하게 자동 연동됩니다. 다른 키를 사용할 때만 입력하세요."
+        placeholder="기본 API 키(서버 설정) 적용됨 — 변경 시에만 입력" if _env_api_key else "Google Gemini API 키를 입력하세요",
+        help="서버의 .env 또는 Secrets API 키는 브라우저로 전송되지 않고 안전하게 자동 연동됩니다. 다른 키를 사용할 때만 입력하세요."
     )
     gemini_key = _custom_gemini_key.strip() or _env_api_key
     if _env_api_key and not _custom_gemini_key.strip():
-        st.caption("🔒 기본 API 키(.env)가 서버 측에 안전하게 적용되어 있습니다.")
+        st.caption("🔒 기본 API 키가 서버 측에 안전하게 적용되어 있습니다.")
     
     # 모델 선택 (무료 쿼터 최적화)
     model_choice = st.selectbox(
@@ -461,6 +468,8 @@ if start_btn:
 
             merged_rubrics = grader.extract_and_merge_rubrics(plan_pages, rubric_pages, progress_callback=step1_cb)
             st.session_state.rubrics = merged_rubrics
+            del plan_pages, rubric_pages
+            gc.collect()
 
             # -----------------------------------------------------------------
             # Step 2: 학생 시험지 자동 분할 및 다중 페이지 병합
@@ -568,12 +577,15 @@ if start_btn:
 
             # 혹시 누락된 레코드 정리 (스캔한 문서 순서 그대로 유지)
             graded_list = [r for r in graded_list if r is not None]
+            total_exam_pages = len(exam_pages)
+            del exam_pages, student_submissions
+            gc.collect()
 
             st.session_state.graded_results = graded_list
             st.session_state.grading_run_id += 1
 
             progress_bar.progress(1.0)
-            status_box.success(f"🎉 채점 및 평어 생성이 완료되었습니다! (총 {len(exam_pages)}페이지 → {len(graded_list)}명 학생 채점 완료)")
+            status_box.success(f"🎉 채점 및 평어 생성이 완료되었습니다! (총 {total_exam_pages}페이지 → {len(graded_list)}명 학생 채점 완료)")
 
         except Exception as ex:
             safe_ex = sanitize_error_message(ex)
