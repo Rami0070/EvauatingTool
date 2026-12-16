@@ -8,6 +8,8 @@ import threading
 from typing import List, Dict, Any, Optional
 from PIL import Image
 
+from core.pdf_processor import enhance_header_image, is_likely_blank_image
+
 # .env 환경 설정 자동 로드 (API 키 보안 및 자동 입력)
 _root_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _env_file = os.path.join(_root_dir, ".env")
@@ -23,17 +25,26 @@ if os.path.exists(_env_file):
     except Exception:
         pass
 
+NON_NAME_WORDS = {
+    "미상", "학생", "이름", "성명", "번호", "학년", "반", "빈칸", "없음", "없습",
+    "국어", "수학", "사회", "과학", "영어", "도덕", "음악", "미술", "체육", "실과",
+    "창체", "평가", "단원", "확인", "점수", "날짜", "제목", "수행평가", "단원평가",
+    "판독불가", "모름", "해당없음", "none", "null"
+}
+
 class GeminiGrader:
     FALLBACK_MODELS = [
         "gemini-3.5-flash-lite",
         "gemini-3.1-flash-lite",
         "gemini-3.5-flash",
-        "gemini-3.8-flash"
+        "gemini-3.8-flash",
+        "gemini-2.5-flash"
     ]
 
     def __init__(self, api_key: str = "", model_name: str = "gemini-3.5-flash-lite"):
         self.api_key = (api_key.strip() if api_key and api_key.strip() else os.getenv("GEMINI_API_KEY", "")).strip()
         self.model_name = model_name.strip()
+        self._model_lock = threading.Lock()
         self._init_client()
 
     def _init_client(self):
@@ -42,18 +53,36 @@ class GeminiGrader:
         try:
             from google import genai
             self.client = genai.Client(api_key=self.api_key)
-        except Exception as e:
+        except Exception:
             import google.generativeai as legacy_genai
             legacy_genai.configure(api_key=self.api_key)
             self.client_type = "legacy"
             self.legacy_genai = legacy_genai
 
-    def _call_with_retry(self, contents: list, json_mode: bool = True, max_retries: int = 6) -> str:
-        """API Rate Limit 및 일시적 오류에 대응하며, Quota 소진 시 자동 모델 전환(Failover) 지원"""
+    def _rotate_model(self, current_model: str) -> str:
+        """스레드 안전하게 다음 예비 모델로 전환합니다."""
+        with self._model_lock:
+            curr_idx = -1
+            for idx, m in enumerate(self.FALLBACK_MODELS):
+                if m in self.model_name:
+                    curr_idx = idx
+                    break
+            next_idx = (curr_idx + 1) % len(self.FALLBACK_MODELS)
+            next_model = self.FALLBACK_MODELS[next_idx]
+            if next_model != self.model_name:
+                print(f"⚠️ [스마트 자동 전환] {self.model_name} 제한/오류 -> {next_model} 로 전환하여 계속 진행합니다.")
+                self.model_name = next_model
+            return self.model_name
+
+    def _call_with_retry(self, contents: list, json_mode: bool = True, max_retries: int = 8) -> str:
+        """API Rate Limit 및 일시적 오류에 대응하며, Quota/모델 오류 시 스레드 안전 자동 Failover 지원"""
         delay = 1.5
         last_error = None
 
         for attempt in range(max_retries):
+            with self._model_lock:
+                active_model = self.model_name
+
             try:
                 if self.client_type == "genai":
                     from google.genai import types
@@ -62,11 +91,11 @@ class GeminiGrader:
                         response_mime_type="application/json" if json_mode else "text/plain"
                     )
                     response = self.client.models.generate_content(
-                        model=self.model_name,
+                        model=active_model,
                         contents=contents,
                         config=config
                     )
-                    return response.text
+                    return response.text or ""
                 else:
                     generation_config = {
                         "temperature": 0.1,
@@ -75,37 +104,36 @@ class GeminiGrader:
                         generation_config["response_mime_type"] = "application/json"
                     
                     model = self.legacy_genai.GenerativeModel(
-                        model_name=self.model_name,
+                        model_name=active_model,
                         generation_config=generation_config
                     )
                     response = model.generate_content(contents)
-                    return response.text
+                    return response.text or ""
 
             except Exception as e:
                 last_error = e
                 err_str = str(e).lower()
                 
-                # 429 RESOURCE_EXHAUSTED / Quota 초과 감지 시 다른 모델로 즉시 자동 Failover 전환
-                if "429" in err_str or "quota" in err_str or "exhausted" in err_str:
-                    curr_idx = -1
-                    for idx, m in enumerate(self.FALLBACK_MODELS):
-                        if m in self.model_name:
-                            curr_idx = idx
-                            break
-                    next_idx = (curr_idx + 1) % len(self.FALLBACK_MODELS)
-                    next_model = self.FALLBACK_MODELS[next_idx]
-                    
-                    if next_model != self.model_name:
-                        print(f"⚠️ [스마트 자동 전환] {self.model_name} 쿼터 제한 도달 -> {next_model} 로 자동 전환하여 계속 진행합니다.")
-                        self.model_name = next_model
-                        time.sleep(1.0)
+                # 404 NOT_FOUND 또는 지원하지 않는 모델 오류 시 즉시 다음 모델로 전환
+                if "404" in err_str or "not found" in err_str or "not supported" in err_str:
+                    new_model = self._rotate_model(active_model)
+                    if new_model != active_model:
+                        time.sleep(0.5)
                         continue
 
-                # 503 Overloaded 또는 일시적 서버 오류 감지
-                if "503" in err_str or "overloaded" in err_str:
+                # 429 RESOURCE_EXHAUSTED / Quota 초과 감지 시 모델 전환 + 점진적 백오프
+                if "429" in err_str or "quota" in err_str or "exhausted" in err_str or "rate" in err_str:
+                    self._rotate_model(active_model)
                     jitter = random.uniform(0.5, 1.5)
-                    time.sleep(delay + jitter)
-                    delay *= 1.5
+                    time.sleep(min(delay, 8.0) + jitter)
+                    delay = min(delay * 1.5, 10.0)
+                    continue
+
+                # 503 Overloaded 또는 일시적 서버 오류 감지
+                if "503" in err_str or "overloaded" in err_str or "timeout" in err_str:
+                    jitter = random.uniform(0.5, 1.5)
+                    time.sleep(min(delay, 8.0) + jitter)
+                    delay = min(delay * 1.5, 10.0)
                 else:
                     time.sleep(1.5)
 
@@ -113,7 +141,7 @@ class GeminiGrader:
 
     def _clean_json_text(self, text: str) -> str:
         """응답에서 마크다운 코드블록(```json ... ```) 제거 및 순수 JSON 문자열 추출"""
-        text = text.strip()
+        text = (text or "").strip()
         if text.startswith("```"):
             lines = text.split("\n")
             if lines[0].startswith("```"):
@@ -122,6 +150,90 @@ class GeminiGrader:
                 lines = lines[:-1]
             text = "\n".join(lines).strip()
         return text
+
+    def _parse_json_response(self, text: str, expect_type: type = dict) -> Any:
+        """AI 응답에서 JSON을 안전하게 파싱하며 dict/list 형태 불일치를 보정합니다."""
+        cleaned = self._clean_json_text(text)
+        parsed = None
+        try:
+            parsed = json.loads(cleaned)
+        except Exception:
+            pattern = r'\[.*\]' if expect_type is list else r'\{.*\}'
+            match = re.search(pattern, cleaned, re.DOTALL)
+            if not match:
+                alt_pattern = r'\{.*\}' if expect_type is list else r'\[.*\]'
+                match = re.search(alt_pattern, cleaned, re.DOTALL)
+            if match:
+                parsed = json.loads(match.group(0))
+            else:
+                raise ValueError(f"JSON 추출 실패: {cleaned[:200]}")
+
+        if expect_type is dict:
+            if isinstance(parsed, list):
+                for item in parsed:
+                    if isinstance(item, dict):
+                        return item
+                raise ValueError("JSON 배열 내에 유효한 객체가 없습니다.")
+            if not isinstance(parsed, dict):
+                raise ValueError("JSON 객체 형태가 아닙니다.")
+            return parsed
+
+        if expect_type is list:
+            if isinstance(parsed, dict):
+                for key in ("pages", "items", "rubrics", "results", "data"):
+                    if isinstance(parsed.get(key), list):
+                        return parsed[key]
+                for v in parsed.values():
+                    if isinstance(v, list):
+                        return v
+                return [parsed]
+            if not isinstance(parsed, list):
+                raise ValueError("JSON 배열 형태가 아닙니다.")
+            return parsed
+
+        return parsed
+
+    @staticmethod
+    def _coerce_bool(val: Any, default: bool = True) -> bool:
+        if isinstance(val, bool):
+            return val
+        if isinstance(val, str):
+            low = val.strip().lower()
+            if low in ("true", "1", "yes", "y"):
+                return True
+            if low in ("false", "0", "no", "n"):
+                return False
+        if isinstance(val, (int, float)):
+            return bool(val)
+        return default
+
+    @staticmethod
+    def _normalize_student_name(raw_name: Any) -> str:
+        """인식된 이름 문자열에서 불필요한 공백/접두어를 제거하고 유효한 한글 이름인지 검증합니다."""
+        s = str(raw_name or "").strip()
+        s = re.sub(r'^(이름|성명)\s*[:：]?\s*', '', s)
+        s = re.sub(r'[\"\'\.\(\)\[\]\s]+', '', s)
+        if not s or s.lower() in NON_NAME_WORDS or s in NON_NAME_WORDS:
+            return ""
+        if any(bad in s for bad in ("없음", "없습", "빈칸", "미상", "판독", "불가", "모름")):
+            return ""
+        if re.match(r'^[가-힣]{2,5}$', s):
+            return s
+        return ""
+
+    @staticmethod
+    def _normalize_student_number(raw_num: Any) -> str:
+        """인식된 학생 번호에서 1~50 사이의 유효한 출석 번호를 추출합니다."""
+        s = str(raw_num or "").strip()
+        if not s or s in ("None", "null", "미상", "빈칸"):
+            return ""
+        digits = re.findall(r'\d+', s)
+        if not digits:
+            return ""
+        num_val = int(digits[0])
+        if 1 <= num_val <= 50:
+            return str(num_val)
+        return ""
 
     # =========================================================================
     # Step 1: 평가 기준 동적 추출 및 통합 (유연한 파싱)
@@ -185,19 +297,10 @@ class GeminiGrader:
             progress_callback(0.4, "Vision AI를 통해 루브릭 및 모범답안 동적 구조화(JSON) 중...")
 
         response_text = self._call_with_retry(contents, json_mode=True)
-        cleaned_json = self._clean_json_text(response_text)
-        
         try:
-            rubrics = json.loads(cleaned_json)
-            if isinstance(rubrics, dict) and "rubrics" in rubrics:
-                rubrics = rubrics["rubrics"]
+            rubrics = self._parse_json_response(response_text, expect_type=list)
         except Exception as parse_err:
-            # 보조 정규식 추출
-            match = re.search(r'\[.*\]', cleaned_json, re.DOTALL)
-            if match:
-                rubrics = json.loads(match.group(0))
-            else:
-                raise ValueError(f"루브릭 JSON 파싱 실패: {parse_err}\n원본 응답:\n{response_text[:300]}")
+            raise ValueError(f"루브릭 JSON 파싱 실패: {parse_err}\n원본 응답:\n{response_text[:300]}")
 
         if progress_callback:
             progress_callback(1.0, f"평가 기준 추출 완료 (총 {len(rubrics)}개 과목/단원 분석됨)")
@@ -207,19 +310,161 @@ class GeminiGrader:
     # =========================================================================
     # Step 2: 학생 시험지 자동 분할 및 다중 페이지 병합
     # =========================================================================
+    def _prepare_page_thumbnail(self, img: Image.Image, max_width: int = 1050) -> Image.Image:
+        """배치 판독용 전체 페이지 이미지를 가독성 유지 범위에서 경량 리사이징합니다."""
+        if img.width <= max_width:
+            return img
+        ratio = max_width / float(img.width)
+        new_h = max(1, int(img.height * ratio))
+        return img.resize((max_width, new_h), Image.Resampling.LANCZOS)
+
+    def _analyze_single_page_header(self, p_item: Dict[str, Any]) -> Dict[str, Any]:
+        """배치 판독 실패 시 단일 페이지 전체 이미지+상단 크롭으로 정밀 재판독합니다."""
+        p_img = p_item["image"]
+        thumb = self._prepare_page_thumbnail(p_img, max_width=1100)
+        try:
+            w, h = p_img.size
+            header_crop = enhance_header_image(p_img.crop((0, 0, w, int(h * 0.35))), upscale=1.3)
+        except Exception:
+            header_crop = thumb
+
+        single_prompt = """
+시험지 1페이지의 전체 레이아웃과 상단 인적사항 영역을 판독하여 다음 JSON 객체로 반환해 주세요.
+
+[판독 기준]
+1. is_blank: 완전히 비어 있는 스캔 뒷장(문제도 답안도 전혀 없음)일 때만 true, 그 외에는 반드시 false.
+2. has_student_info_box: 상단에 '학년/반/번호/이름' 등 학생 인적사항 기재란이 인쇄되어 있으면 true, 없으면 false.
+3. has_exam_title: 수행평가/단원평가 제목 등 첫 장 표지 헤더가 있으면 true, 없으면 false.
+4. first_question_num: 이 페이지에서 가장 먼저 보이는 문항 번호 정수(예: 1, 4). 문항 번호가 보이지 않으면 null.
+5. is_new_student_header: 새로운 학생의 첫 페이지이면 true, 앞장의 뒷장/연속 페이지이면 false.
+6. 학년, 반, 번호(1~50 사이 숫자 또는 '미상'), 이름(학생 손글씨 한글 이름, 빈칸이면 '미상'), 과목, 단원명.
+
+[응답 JSON]
+{
+  "is_blank": false,
+  "has_student_info_box": true,
+  "has_exam_title": true,
+  "first_question_num": 1,
+  "is_new_student_header": true,
+  "학년": "",
+  "반": "",
+  "번호": "미상",
+  "이름": "미상",
+  "과목": "",
+  "단원명": ""
+}
+"""
+        contents = [
+            single_prompt,
+            f"파일명: {p_item.get('filename', '')}, 페이지: {p_item.get('page_num', 1)}",
+            "[상단 인적사항 영역 확대]",
+            header_crop,
+            "[페이지 전체 이미지]",
+            thumb
+        ]
+        try:
+            resp = self._call_with_retry(contents, json_mode=True)
+            data = self._parse_json_response(resp, expect_type=dict)
+            return data
+        except Exception:
+            # 판독 실패 시 뒷장으로 강제 병합하지 않고 독립 학생 페이지로 보존
+            return {
+                "is_blank": False,
+                "has_student_info_box": True,
+                "has_exam_title": False,
+                "first_question_num": None,
+                "is_new_student_header": True,
+                "학년": "",
+                "반": "",
+                "번호": "미상",
+                "이름": "미상",
+                "과목": "",
+                "단원명": ""
+            }
+
+    def _analyze_page_batch(self, batch_items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """연속된 여러 시험지 페이지를 한 번에 비교 판독하여 경계 인식 정확도와 속도를 극대화합니다."""
+        batch_len = len(batch_items)
+        batch_prompt = f"""
+다음 {batch_len}개의 이미지는 스캔 순서대로 연속된 초등학교 수행평가 시험지 페이지들입니다.
+각 페이지를 순서대로 비교하여, 페이지별로 학생 구분 여부(1장짜리 단면 시험지인지, 2장 이상 앞·뒷장 시험지인지)와 인적사항을 판독해 주세요.
+
+[핵심 판독 규칙]
+- 각 페이지가 '새로운 학생의 첫 페이지'이면 `is_new_student_header: true`, 앞 페이지 학생의 '뒷장/이어지는 페이지'이면 `is_new_student_header: false`로 판정하세요.
+- 예: 모든 페이지에 이름 기재란이 있고 1번 문항부터 시작한다면 각 페이지가 서로 다른 학생이므로 모두 `is_new_student_header: true`입니다.
+- 예: 1쪽은 1~3번 문항+이름칸, 2쪽은 4~6번 문항(이름칸 없음)이라면 1쪽은 `true`, 2쪽은 `false`입니다.
+- `is_blank`는 문제와 글씨가 전혀 없는 완전한 빈 스캔 뒷장일 때만 `true`로 하세요.
+- 지문 속 등장인물 이름이 아니라, 상단 '이름:' 란에 손글씨로 적힌 학생 이름을 읽으세요.
+
+반드시 아래 JSON 배열 형식으로 **정확히 {batch_len}개**의 객체를 `page_index` 1부터 {batch_len}까지 순서대로 반환하세요:
+[
+  {{
+    "page_index": 1,
+    "is_blank": false,
+    "has_student_info_box": true,
+    "has_exam_title": true,
+    "first_question_num": 1,
+    "is_new_student_header": true,
+    "학년": "4",
+    "반": "7",
+    "번호": "1",
+    "이름": "김철수",
+    "과목": "수학",
+    "단원명": "1. 분수의 덧셈과 뺄셈"
+  }}
+]
+"""
+        contents = [batch_prompt]
+        for idx, p_item in enumerate(batch_items, 1):
+            thumb = self._prepare_page_thumbnail(p_item["image"], max_width=1050)
+            contents.append(f"[page_index: {idx} | 파일명: {p_item.get('filename', '')} p.{p_item.get('page_num', 1)}]")
+            contents.append(thumb)
+
+        results_by_pos: List[Optional[Dict[str, Any]]] = [None] * batch_len
+        try:
+            resp = self._call_with_retry(contents, json_mode=True)
+            parsed_list = self._parse_json_response(resp, expect_type=list)
+            for list_idx, entry in enumerate(parsed_list):
+                if not isinstance(entry, dict):
+                    continue
+                p_idx_raw = entry.get("page_index")
+                target_pos = None
+                if isinstance(p_idx_raw, int) and 1 <= p_idx_raw <= batch_len:
+                    target_pos = p_idx_raw - 1
+                elif isinstance(p_idx_raw, str) and p_idx_raw.strip().isdigit():
+                    val = int(p_idx_raw.strip())
+                    if 1 <= val <= batch_len:
+                        target_pos = val - 1
+                elif len(parsed_list) == batch_len:
+                    target_pos = list_idx
+
+                if target_pos is not None and results_by_pos[target_pos] is None:
+                    results_by_pos[target_pos] = entry
+        except Exception:
+            pass
+
+        # 누락되거나 파싱 실패한 페이지만 단일 페이지 정밀 재판독 수행
+        final_headers: List[Dict[str, Any]] = []
+        for idx, res in enumerate(results_by_pos):
+            if res is None:
+                final_headers.append(self._analyze_single_page_header(batch_items[idx]))
+            else:
+                final_headers.append(res)
+        return final_headers
+
     def group_student_exam_pages(
         self,
         exam_pages: List[Dict[str, Any]],
-        split_mode: str = "2pages",  # "2pages" (2장 앞/뒤), "1page" (1장), "auto" (AI 자동 판독)
+        split_mode: str = "auto",  # "auto" (AI 자동 판독), "2pages" (2장 앞/뒤), "1page" (1장)
         progress_callback=None,
         *args,
         **kwargs
     ) -> List[Dict[str, Any]]:
         """
         학생 시험지를 분할 및 병합합니다.
+        - "auto": Vision AI 연속 배치 판독 + 문항/인적사항 일관성 검증으로 1장/2장/혼합 시험지 자동 분할
         - "2pages": 앞·뒷장 2페이지 단위로 즉시 분할 (API 호출 0회, 쿼터 소모 0)
         - "1page": 1페이지 단위로 즉시 분할 (API 호출 0회, 쿼터 소모 0)
-        - "auto": Vision AI로 헤더를 판독하여 자동 병합
         """
         if "split_mode" in kwargs:
             split_mode = kwargs["split_mode"]
@@ -233,17 +478,15 @@ class GeminiGrader:
             return []
 
         # 1. 파일별로 페이지들을 분리 (예: 국어 파일 페이지들과 수학 파일 페이지들을 절대 섞지 않음)
-        files_dict = {}
+        files_dict: Dict[str, List[Dict[str, Any]]] = {}
         for p in exam_pages:
             fn = p.get("filename", "시험지.pdf")
             files_dict.setdefault(fn, []).append(p)
 
         def detect_subject_from_filename(filename_str: str) -> str:
             sub_candidates = ["국어", "수학", "사회", "과학", "영어", "도덕", "음악", "미술", "체육", "실과"]
-            for s in sub_candidates:
-                if s in filename_str:
-                    return s
-            return ""
+            matched = [s for s in sub_candidates if s in filename_str]
+            return matched[0] if len(matched) == 1 else ""
 
         student_submissions = []
 
@@ -274,7 +517,7 @@ class GeminiGrader:
                         "pages": pages_chunk
                     })
             if progress_callback:
-                progress_callback(0.4, f"파일별 2페이지 단위로 총 {len(student_submissions)}명 학생 시험지를 분할했습니다. (쿼터 소모 0)")
+                progress_callback(1.0, f"파일별 2페이지 단위로 총 {len(student_submissions)}명 학생 시험지를 분할했습니다. (쿼터 소모 0)")
             return student_submissions
 
         # 3. 1페이지 단위 즉시 분할 모드 (초고속, 쿼터 소모 0회, 파일별 독립 분할)
@@ -299,171 +542,151 @@ class GeminiGrader:
                         }]
                     })
             if progress_callback:
-                progress_callback(0.4, f"파일별 1페이지 단위로 총 {len(student_submissions)}명 학생 시험지를 분할했습니다. (쿼터 소모 0)")
+                progress_callback(1.0, f"파일별 1페이지 단위로 총 {len(student_submissions)}명 학생 시험지를 분할했습니다. (쿼터 소모 0)")
             return student_submissions
 
-        # 3. Vision AI 자동 판독 모드
-        header_prompt = """
-시험지 페이지의 상단 헤더 영역을 판독하여 다음 정보를 JSON 객체로 반환해 주세요.
+        # 4. Vision AI 연속 배치 자동 판독 모드 (파일별 독립 처리)
+        BATCH_SIZE = 5
+        all_batches = []
+        for fn, f_pages in files_dict.items():
+            for start in range(0, len(f_pages), BATCH_SIZE):
+                all_batches.append((fn, start, f_pages[start:start + BATCH_SIZE]))
 
-[판독 항목]
-1. is_new_student_header: 이 페이지가 새로운 학생의 첫 페이지(상단에 반, 번호, 이름 기재란이 명확히 존재하는 경우)이면 true, 
-   인적사항 기재란이 없고 문항 번호가 이어지거나 앞장의 뒷장/이음페이지이면 false.
-2. 학년: 숫자 (예: 4)
-3. 반: 숫자 (예: 7)
-4. 번호: 숫자 또는 미상 (예: 1, 15, 미상)
-5. 이름: 학생 이름 (예: 홍길동, 빈칸인 경우 '미상')
-6. 과목: 국어 / 수학 / 사회 / 과학 / 도덕 / 음악 / 미술 등
-7. 단원명: 표기된 단원명 또는 평가범위 (예: 3. 의견을 모아서)
-
-[응답 JSON 스키마]
-{
-  "is_new_student_header": true,
-  "학년": 4,
-  "반": 7,
-  "번호": "1",
-  "이름": "김철수",
-  "과목": "수학",
-  "단원명": "1. 분수의 덧셈과 뺄셈"
-}
-"""
-        page_analyses = [None] * total
-        unknown_counter = 1
+        file_headers: Dict[str, List[Optional[Dict[str, Any]]]] = {
+            fn: [None] * len(f_pages) for fn, f_pages in files_dict.items()
+        }
+        completed_pages = 0
         completed_lock = threading.Lock()
-        completed_count = 0
 
-        def process_single_header(task_args):
-            idx, p_item = task_args
-            p_img = p_item["image"]
-            
-            # 헤더 판독 최적화: 시험지 상단 28% 영역만 잘라서 전송 (용량 1/4 감소 & 처리속도 급상승)
-            try:
-                w, h = p_img.size
-                header_crop = p_img.crop((0, 0, w, int(h * 0.28)))
-            except Exception:
-                header_crop = p_img
+        def run_batch(batch_tuple):
+            fn, start, chunk = batch_tuple
+            headers = self._analyze_page_batch(chunk)
+            return fn, start, headers
 
-            contents = [
-                header_prompt,
-                f"파일명: {p_item['filename']}, 페이지: {p_item['page_num']}",
-                header_crop
-            ]
-            
-            try:
-                resp = self._call_with_retry(contents, json_mode=True)
-                cleaned = self._clean_json_text(resp)
-                header_data = json.loads(cleaned)
-            except Exception:
-                header_data = {
-                    "is_new_student_header": True,
-                    "학년": "",
-                    "반": "",
-                    "번호": "미상",
-                    "이름": "미상",
-                    "과목": "",
-                    "단원명": ""
-                }
-
-            return idx, {
-                "page_info": p_item,
-                "header": header_data
-            }
-
-        # 4개 동시 스레드로 병렬 판독 (88페이지도 30~50초 내에 초고속 완료)
-        max_workers = min(4, total) if total > 0 else 1
+        max_workers = min(3, len(all_batches)) if all_batches else 1
         with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
-            tasks = [(i, p) for i, p in enumerate(exam_pages)]
-            futures = [executor.submit(process_single_header, t) for t in tasks]
-
+            futures = [executor.submit(run_batch, b) for b in all_batches]
             for future in concurrent.futures.as_completed(futures):
-                try:
-                    idx, result = future.result()
-                    page_analyses[idx] = result
-                except Exception as ex:
-                    pass
-
+                fn, start, headers = future.result()
+                for offset, h_data in enumerate(headers):
+                    file_headers[fn][start + offset] = h_data
                 with completed_lock:
-                    completed_count += 1
+                    completed_pages += len(headers)
                     if progress_callback:
-                        pct = 0.1 + (completed_count / total) * 0.4
-                        progress_callback(pct, f"시험지 페이지 헤더 판독 중... ({completed_count}/{total} 페이지)")
+                        pct = 0.1 + (completed_pages / total) * 0.8
+                        progress_callback(pct, f"시험지 구성 자동 분석 중... ({completed_pages}/{total} 페이지)")
 
-        # 다중 페이지 병합 처리
-        student_submissions = []
-        current_student = None
+        # 파일 단위로 순차 병합 및 일관성 검증 (다른 파일 간 학생 병합 원천 차단)
+        unknown_counter = 1
+        for fn, f_pages in files_dict.items():
+            inferred_sub = detect_subject_from_filename(fn)
+            headers_list = file_headers[fn]
+            current_student = None
 
-        for idx, item in enumerate(page_analyses):
-            if item is None:
-                item = {
-                    "page_info": exam_pages[idx],
-                    "header": {"is_new_student_header": False, "번호": "미상", "이름": "미상"}
+            for idx, p_item in enumerate(f_pages):
+                header = headers_list[idx] or {}
+                p_img = p_item["image"]
+
+                # 빈 스캔 뒷장 제외 (AI와 로컬 픽셀 검사 모두 빈 페이지일 때만 제외)
+                if self._coerce_bool(header.get("is_blank"), False) and is_likely_blank_image(p_img):
+                    continue
+
+                page_meta = {
+                    "filename": p_item.get("filename", fn),
+                    "page_num": p_item.get("page_num", idx + 1),
+                    "image": p_img
                 }
-            header = item["header"]
-            p_img = item["page_info"]["image"]
-            page_meta = {
-                "filename": item["page_info"]["filename"],
-                "page_num": item["page_info"]["page_num"],
-                "image": p_img
-            }
 
-            is_new = header.get("is_new_student_header", True)
+                parsed_name = self._normalize_student_name(header.get("이름"))
+                parsed_num = self._normalize_student_number(header.get("번호"))
+                has_info_box = self._coerce_bool(header.get("has_student_info_box"), False)
+                has_title = self._coerce_bool(header.get("has_exam_title"), False)
 
-            # 첫 페이지이거나 새로운 학생의 헤더가 명확한 경우
-            if is_new or current_student is None:
-                # 번호 처리
-                raw_num = str(header.get("번호", "")).strip()
-                if not raw_num or raw_num == "None" or raw_num == "미상" or not any(char.isdigit() for char in raw_num):
-                    assigned_num = f"미상_{unknown_counter}"
-                    unknown_counter += 1
+                raw_fq = header.get("first_question_num")
+                first_q: Optional[int] = None
+                if isinstance(raw_fq, int):
+                    first_q = raw_fq
+                elif isinstance(raw_fq, str) and raw_fq.strip().isdigit():
+                    first_q = int(raw_fq.strip())
+
+                if current_student is None:
+                    is_new = True
                 else:
-                    digits = re.findall(r'\d+', raw_num)
-                    assigned_num = digits[0] if digits else f"미상_{unknown_counter}"
+                    is_new = self._coerce_bool(header.get("is_new_student_header"), True)
+                    prev_name = self._normalize_student_name(current_student.get("이름"))
+                    prev_num = self._normalize_student_number(current_student.get("번호"))
+                    prev_fq = current_student.get("_first_q")
+                    prev_has_info = current_student.get("_has_info_box", False)
 
-                name = str(header.get("이름", "")).strip()
-                if not name or name == "None" or name == "빈칸":
-                    name = "미상"
+                    name_differs = bool(parsed_name and prev_name and parsed_name != prev_name)
+                    num_differs = bool(parsed_num and prev_num and parsed_num != prev_num)
+                    same_student_explicit = bool(parsed_name and prev_name and parsed_name == prev_name and not num_differs)
 
-                current_student = {
-                    "student_key": f"{header.get('반','')}_{assigned_num}_{name}",
-                    "학년": header.get("학년", ""),
-                    "반": header.get("반", ""),
-                    "번호": assigned_num,
-                    "이름": name,
-                    "과목": header.get("과목", ""),
-                    "단원명": header.get("단원명", ""),
-                    "pages": [page_meta]
-                }
-                student_submissions.append(current_student)
-            else:
-                # 뒷장이므로 직전 학생의 pages 리스트에 추가 병합!
-                current_student["pages"].append(page_meta)
-                # 만약 과목이나 단원명이 첫 장에 비어있었고 뒷장에 있다면 보완
-                if not current_student.get("과목") and header.get("과목"):
-                    current_student["과목"] = header.get("과목")
-                if not current_student.get("단원명") and header.get("단원명"):
-                    current_student["단원명"] = header.get("단원명")
+                    # 서로 다른 학생을 하나로 합치는 오병합 방지 규칙
+                    if name_differs or num_differs:
+                        is_new = True
+                    elif first_q == 1 and not same_student_explicit and (prev_fq == 1 or has_info_box or has_title):
+                        is_new = True
+                    elif has_info_box and has_title and prev_has_info and not same_student_explicit and (first_q is None or first_q == 1):
+                        is_new = True
+                    elif same_student_explicit and first_q is not None and first_q > 1:
+                        # 뒷장 상단에도 동일 학생 이름이 반복 인쇄/기재된 경우 뒷장으로 병합
+                        is_new = False
+
+                if is_new:
+                    if parsed_num:
+                        assigned_num = parsed_num
+                    else:
+                        assigned_num = f"미상_{unknown_counter}"
+                        unknown_counter += 1
+
+                    final_name = parsed_name if parsed_name else "미상"
+                    raw_sub = str(header.get("과목", "") or "").strip()
+                    sub_val = raw_sub if raw_sub and raw_sub not in ("None", "null") else inferred_sub
+
+                    current_student = {
+                        "student_key": f"{fn}_{header.get('반','')}_{assigned_num}_{final_name}_{idx+1}",
+                        "source_file": fn,
+                        "학년": str(header.get("학년", "") or "").strip(),
+                        "반": str(header.get("반", "") or "").strip(),
+                        "번호": assigned_num,
+                        "이름": final_name,
+                        "과목": sub_val,
+                        "단원명": str(header.get("단원명", "") or "").strip(),
+                        "pages": [page_meta],
+                        "_first_q": first_q,
+                        "_has_info_box": has_info_box
+                    }
+                    student_submissions.append(current_student)
+                else:
+                    current_student["pages"].append(page_meta)
+                    if not current_student.get("과목") and header.get("과목"):
+                        current_student["과목"] = str(header.get("과목")).strip()
+                    if not current_student.get("단원명") and header.get("단원명"):
+                        current_student["단원명"] = str(header.get("단원명")).strip()
+
+        # 내부 판별용 임시 키 제거
+        for st_item in student_submissions:
+            st_item.pop("_first_q", None)
+            st_item.pop("_has_info_box", None)
 
         if progress_callback:
-            progress_callback(0.6, f"시험지 분할 및 다중 페이지 병합 완료: 총 {len(student_submissions)}명 학생 식별됨")
+            progress_callback(1.0, f"시험지 분할 및 병합 완료: 총 {total}페이지 → {len(student_submissions)}명 학생 식별됨")
 
         return student_submissions
 
     def _recognize_name_from_crop(self, header_img: Image.Image) -> str:
         """인적사항 크롭 이미지에서 손글씨 학생 이름만 정밀 핀포인트 추출 (2차 안전장치)"""
         try:
+            enhanced = enhance_header_image(header_img, upscale=1.6)
             name_prompt = (
-                "이 이미지는 초등학교 시험지 상단의 [반, 번호, 이름] 기재란입니다. "
-                "연필이나 볼펜으로 적힌 학생의 손글씨 이름(보통 2~4글자 한글 이름, 예: 김민수, 이서연 등)만 정확히 단답형으로 출력하세요. "
-                "설명, 따옴표, 접두어 없이 이름만 한글로 출력하세요. "
-                "손글씨 이름이 전혀 없거나 빈칸이면 '미상'이라고만 출력하세요."
+                "이 이미지는 초등학교 시험지 상단의 [학년/반/번호/이름] 기재란입니다. "
+                "연필이나 볼펜으로 학생이 직접 적은 손글씨 이름(보통 2~4글자 한글 이름, 예: 김민수, 이서연)만 정확히 출력하세요. "
+                "인쇄된 제목·과목명·'이름' 같은 라벨이나 설명·따옴표 없이 손글씨 이름만 출력하세요. "
+                "손글씨 이름이 전혀 적혀 있지 않거나 읽을 수 없으면 반드시 '미상'이라고만 출력하세요."
             )
-            resp = self._call_with_retry([name_prompt, header_img], json_mode=False, max_retries=3)
-            cleaned = resp.strip().replace('"', '').replace("'", "").replace(".", "").strip()
-            # 한글 2~4글자 이름 추출
-            hangul_match = re.search(r'[가-힣]{2,4}', cleaned)
-            if hangul_match:
-                return hangul_match.group(0)
-            return cleaned if cleaned and cleaned != "미상" else ""
+            resp = self._call_with_retry([name_prompt, enhanced], json_mode=False, max_retries=3)
+            return self._normalize_student_name(resp)
         except Exception:
             return ""
 
@@ -538,7 +761,9 @@ class GeminiGrader:
         """
         target_subject = str(student.get("과목", "")).strip()
         target_unit = str(student.get("단원명", "")).strip()
-        scan_order_num = str(student.get("번호", "1")).strip()
+        step2_num = self._normalize_student_number(student.get("번호"))
+        raw_num_digits = re.findall(r'\d+', str(student.get("번호", "")))
+        scan_order_num = step2_num or (raw_num_digits[0] if raw_num_digits else "1")
 
         # 1. 학생의 과목에 일치하는 모든 교사별 평가 기준안 수집
         relevant_rubrics = []
@@ -560,13 +785,14 @@ class GeminiGrader:
 
         rubric_summary = json.dumps(relevant_rubrics, ensure_ascii=False, indent=2) if relevant_rubrics else "평가 기준 없음"
 
-        # 3. 시험지 1페이지 상단 인적사항 영역 선명 크롭 (이름/번호 핀포인트 인식용)
+        # 3. 시험지 1페이지 상단 인적사항 영역 고해상도 크롭 및 대비 보정 (이름/번호 핀포인트 인식용)
         first_page_img = student["pages"][0]["image"] if student.get("pages") else None
         header_crop = None
         if first_page_img:
             try:
                 w, h = first_page_img.size
-                header_crop = first_page_img.crop((0, 0, w, int(h * 0.22)))
+                raw_crop = first_page_img.crop((0, 0, w, int(h * 0.35)))
+                header_crop = enhance_header_image(raw_crop, upscale=1.5)
             except Exception:
                 header_crop = None
 
@@ -578,7 +804,7 @@ class GeminiGrader:
 
 [학생 기본 정보]
 - 과목: {target_subject or '시험지 표기 과목'}
-- 스캔 순번: {scan_order_num}번 (※ 시험지는 1번부터 차례대로 정리되어 있습니다)
+- 참고 순번: {scan_order_num}번 (실제 시험지에 손글씨 번호가 적혀 있다면 반드시 시험지의 실제 번호를 우선하세요)
 
 [채점 및 판독 핵심 지침]
 ★ 절대 준수 사항 1: [교사별 평가 기준안 기준 1:1 대조 채점]
@@ -587,10 +813,10 @@ class GeminiGrader:
 - '답안요약_및_근거'란에는 기준안의 정답 대비 학생이 맞힌 문항과 틀린 문항, 구체적인 오류 원인을 상세히 기술하세요.
 
 ★ 절대 준수 사항 2: [학생 인적사항(이름/번호) 정확 판독 - 지문 속 인물 혼동 절대 금지]
-- 제공된 [이미지 1]은 시험지 1페이지 상단의 '반, 번호, 이름' 기재란 확대본입니다.
+- 제공된 [이미지 1]은 시험지 1페이지 상단(35%) 인적사항 기재란을 확대·보정한 이미지입니다. (만약 인적사항이 아래쪽이나 다른 위치에 있다면 [학생 시험지 1페이지 전체]에서 찾아 읽으세요.)
 - '이름: ( )' 란에 학생이 연필/볼펜으로 쓴 실제 손글씨 이름을 정확하게 읽어 응답 JSON의 '이름'에 적으세요. (초등학생 이름은 보통 2~4글자 한글)
-- ★ 주의: 시험 문제나 지문 속 이야기의 등장인물(소설 주인공, 역사 인물, 지문 속 대화 상대 등)을 절대로 학생 이름으로 쓰지 마십시오! 오직 상단 '이름:' 란에 손글씨로 쓴 이름만 적어야 합니다.
-- '번호: ( )' 란의 손글씨 번호도 읽으세요. (스캔 순서상 기본 번호는 {scan_order_num}번입니다.)
+- ★ 주의: 시험 문제나 지문 속 이야기의 등장인물(소설 주인공, 역사 인물, 지문 속 대화 상대 등)을 절대로 학생 이름으로 쓰지 마십시오! 오직 '이름:' 란에 손글씨로 쓴 이름만 적어야 합니다. 이름이 빈칸이거나 전혀 읽을 수 없으면 '미상'으로 적으세요.
+- '번호: ( )' 란의 손글씨 번호(보통 1~35 사이 숫자)를 정확히 읽으세요. 날짜(년/월/일)나 학년/반, 문항 번호와 혼동하지 마세요. 빈칸이면 '미상'으로 적으세요.
 
 ★ 절대 준수 사항 3: [100자 내외 개별화 평어 작성 - 긍정적 성장 지향 서술, '다만' 등 부정적 표현 일체 금지]
 - 분량 준수: 공백 포함 **반드시 90자 ~ 110자 사이 (100자 내외)** 로 정밀하게 작성하세요. (85자 미만 또는 115자 초과 엄격히 금지)
@@ -625,9 +851,9 @@ class GeminiGrader:
 
 [응답 JSON 스키마]
 {{
-  "반": "시험지 1쪽 상단에 적힌 반 숫자",
-  "번호": "{scan_order_num}",
-  "이름": "시험지 1쪽 상단에 손글씨로 적힌 실제 학생 이름 (한글 2~4자)",
+  "반": "시험지 1쪽 상단에 적힌 반 숫자 (예: 7)",
+  "번호": "시험지 1쪽 상단에 손글씨로 적힌 학생 번호 숫자 (1~50 사이 정수, 미기재 시 '미상')",
+  "이름": "시험지 1쪽 상단에 손글씨로 적힌 실제 학생 이름 (한글 2~4자, 미기재 시 '미상')",
   "과목": "{target_subject or '시험지 과목'}",
   "단원명": "시험지 단원 번호 및 명칭",
   "답안요약_및_근거": "기준안의 정답 대비 학생이 맞힌 문항 및 오답 사유 구체적 기술",
@@ -638,7 +864,7 @@ class GeminiGrader:
 
         contents = [grading_prompt]
         if header_crop:
-            contents.append("[★ [이미지 1] 학생 인적사항 기재란 확대 이미지 - 학생의 실제 손글씨 이름과 번호는 반드시 여기서 정확히 판독하세요]")
+            contents.append("[★ [이미지 1] 학생 인적사항 기재란 확대·보정 이미지 - 손글씨 이름과 번호를 우선 여기서 판독하세요]")
             contents.append(header_crop)
 
         for p_idx, page in enumerate(student["pages"]):
@@ -646,23 +872,16 @@ class GeminiGrader:
             contents.append(page["image"])
 
         response_text = self._call_with_retry(contents, json_mode=True)
-        cleaned = self._clean_json_text(response_text)
-        
         try:
-            grade_result = json.loads(cleaned)
-        except Exception as e:
-            # 보조 정규식 파싱
-            match = re.search(r'\{.*\}', cleaned, re.DOTALL)
-            if match:
-                grade_result = json.loads(match.group(0))
-            else:
-                grade_result = {
-                    "과목": target_subject,
-                    "단원명": "",
-                    "답안요약_및_근거": "채점 분석 중 일시적 파싱 오류 발생",
-                    "등급": "보통",
-                    "평가의견": "평가 기준에 따른 주요 성취 요소를 충실히 이해하고 과제를 성실히 수행함. 문제 해결 과정을 단계별로 차분히 점검하며 발전시켜 나간다면 한층 우수한 성취가 기대됨."
-                }
+            grade_result = self._parse_json_response(response_text, expect_type=dict)
+        except Exception:
+            grade_result = {
+                "과목": target_subject,
+                "단원명": target_unit,
+                "답안요약_및_근거": "채점 분석 중 일시적 파싱 오류 발생",
+                "등급": "보통",
+                "평가의견": "평가 기준에 따른 주요 성취 요소를 충실히 이해하고 과제를 성실히 수행함. 문제 해결 과정을 단계별로 차분히 점검하며 발전시켜 나간다면 한층 우수한 성취가 기대됨."
+            }
 
         # 4단계 등급 유효성 보정
         valid_grades = ["매우잘함", "잘함", "보통", "노력요함"]
@@ -674,28 +893,17 @@ class GeminiGrader:
                 break
         grade_result["등급"] = final_grade
 
-        # 번호 보정: 시험지는 항상 번호 순서대로 정리되어 있으므로 스캔 순번(1, 2, 3...)을 최우선 기준으로 유지
-        parsed_num = str(grade_result.get("번호", "")).strip()
-        digits = re.findall(r'\d+', parsed_num)
-        if digits and abs(int(digits[0]) - int(scan_order_num)) <= 2:
-            grade_result["번호"] = digits[0]
-        else:
-            grade_result["번호"] = scan_order_num
+        # 번호 보정: 손글씨로 판독된 1~50번 번호를 우선 보존하고, 미판독 시 2단계 번호/스캔 순번 사용
+        recognized_num = self._normalize_student_number(grade_result.get("번호"))
+        grade_result["번호"] = recognized_num or step2_num or scan_order_num
 
-        # 이름 보정: AI가 읽은 이름 검증 및 2차 전담 핀포인트 판독
-        parsed_name = str(grade_result.get("이름", "")).strip()
-        # 유효한 한글 이름인지 검증 (2~4자)
-        is_valid_name = bool(re.match(r'^[가-힣]{2,4}$', parsed_name)) and parsed_name not in ["미상", "학생", "None", "null"]
-
-        if not is_valid_name and header_crop:
-            # 2차 핀포인트 전담 판독 실행 (속도가 조금 느려지더라도 확실히 인식!)
-            refined_name = self._recognize_name_from_crop(header_crop)
-            if refined_name and re.match(r'^[가-힣]{2,4}$', refined_name):
-                grade_result["이름"] = refined_name
-            else:
-                grade_result["이름"] = parsed_name if parsed_name and parsed_name not in ["None", "null"] else f"학생_{scan_order_num}"
-        else:
-            grade_result["이름"] = parsed_name if is_valid_name else f"학생_{scan_order_num}"
+        # 이름 보정: 1차 판독 -> 실패 시 확대·보정 크롭으로 2차 전담 판독 -> 2단계 인식 이름 순으로 복구
+        recognized_name = self._normalize_student_name(grade_result.get("이름"))
+        if not recognized_name and header_crop:
+            recognized_name = self._recognize_name_from_crop(header_crop)
+        if not recognized_name:
+            recognized_name = self._normalize_student_name(student.get("이름"))
+        grade_result["이름"] = recognized_name or f"학생_{grade_result['번호']}"
 
         # 평어 정제 및 글자 수 재계산 (학생 지칭 주어 및 문제 번호/선택지 기호 완벽 제거)
         raw_comment = str(grade_result.get("평가의견", "")).strip()

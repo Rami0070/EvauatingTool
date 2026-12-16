@@ -99,8 +99,9 @@ def create_grading_excel(results: List[Dict[str, Any]]) -> bytes:
     created_sheet_names = []
 
     for group_key, items in grouped_data.items():
-        # 정렬: 학생 번호 기준 정수 오름차순
-        items.sort(key=get_student_sort_key)
+        # 스캔한 문서 순서 그대로 유지 (scan_order가 명시된 경우에만 스캔 순번 기준 정렬)
+        if items and all("scan_order" in item for item in items):
+            items.sort(key=lambda x: x["scan_order"])
 
         sheet_title = clean_sheet_name(group_key, created_sheet_names)
         created_sheet_names.append(sheet_title)

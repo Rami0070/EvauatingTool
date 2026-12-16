@@ -39,9 +39,9 @@ importlib.reload(core.pdf_processor)
 importlib.reload(core.gemini_grader)
 importlib.reload(core.excel_exporter)
 
-from core.pdf_processor import convert_multiple_pdfs_to_page_items
+from core.pdf_processor import convert_multiple_pdfs_to_page_items, count_pdf_pages
 from core.gemini_grader import GeminiGrader
-from core.excel_exporter import create_grading_excel, get_student_sort_key
+from core.excel_exporter import create_grading_excel
 
 # -----------------------------------------------------------------------------
 # 1. 페이지 기본 설정 및 파스텔 그린 3D 테마 CSS
@@ -239,6 +239,8 @@ if "graded_results" not in st.session_state:
     st.session_state.graded_results = []
 if "editing_dfs" not in st.session_state:
     st.session_state.editing_dfs = {}
+if "grading_run_id" not in st.session_state:
+    st.session_state.grading_run_id = 0
 
 # -----------------------------------------------------------------------------
 # 3. 사이드바 설정 영역
@@ -269,18 +271,18 @@ with st.sidebar:
     )
 
     st.markdown("---")
-    st.markdown("### 📑 시험지 구성 방식 (쿼터 절약)")
+    st.markdown("### 📑 시험지 구성 방식")
 
     split_mode_choice = st.radio(
         "시험지 페이지 분할 방식",
         options=[
-            ("2pages", "📄 2페이지씩 앞·뒷장 (추천: 쿼터 소모 0회 / 초고속)"),
-            ("1page", "📄 1페이지씩 단면 (쿼터 소모 0회 / 초고속)"),
-            ("auto", "🔍 AI 자동 감지 (양식 불규칙 시)")
+            ("auto", "🔍 AI 자동 감지 (추천: 1장/2장/혼합 자동 판별)"),
+            ("1page", "📄 1페이지씩 단면 고정 (쿼터 소모 0회)"),
+            ("2pages", "📄 2페이지씩 앞·뒷장 고정 (쿼터 소모 0회)")
         ],
         format_func=lambda x: x[1],
         index=0,
-        help="앞·뒷장 2페이지 단위로 선택하시면 헤더 판독에 API를 전혀 쓰지 않아 일일 무료 쿼터를 100% 아낄 수 있습니다."
+        help="기본값(AI 자동 감지)은 연속 페이지를 비교해 1장 단면/2장 양면 시험지를 자동으로 구분합니다. 양식이 완전히 균일하다면 1페이지/2페이지 고정을 선택해 API 호출을 더 줄일 수 있습니다."
     )[0]
     
     st.markdown("---")
@@ -298,9 +300,9 @@ with st.sidebar:
     
     dpi_choice = st.select_slider(
         "📄 PDF 이미지 변환 해상도 (DPI)",
-        options=[100, 150, 200],
-        value=150,
-        help="DPI가 높을수록 작은 손글씨와 그래프가 더 선명해지며, 150이 속도와 화질 균형에 이상적입니다."
+        options=[150, 200, 250],
+        value=200,
+        help="DPI가 높을수록 연필 손글씨·번호·그래프 인식률이 높아지며, 200이 정확도와 속도의 균형에 이상적입니다."
     )
 
     st.markdown("---")
@@ -386,6 +388,30 @@ with col3:
         label_visibility="collapsed"
     )
 
+if exam_files:
+    try:
+        pdf_meta_list = count_pdf_pages(exam_files)
+        total_uploaded_pages = sum(m["page_count"] for m in pdf_meta_list)
+        if split_mode_choice == "auto":
+            st.info(
+                f"📄 업로드된 시험지: **{len(pdf_meta_list)}개 파일 / 총 {total_uploaded_pages}페이지** "
+                f"(AI 자동 감지가 1장·2장·혼합 시험지를 자동으로 구분하여 빠짐없이 채점합니다)"
+            )
+        elif split_mode_choice == "1page":
+            st.info(
+                f"📄 업로드된 시험지: **{len(pdf_meta_list)}개 파일 / 총 {total_uploaded_pages}페이지** → "
+                f"'1페이지씩 단면 고정' 기준 예상 학생 수: **{total_uploaded_pages}명**"
+            )
+        else:
+            est_2p = sum((m["page_count"] + 1) // 2 for m in pdf_meta_list)
+            st.warning(
+                f"📄 업로드된 시험지: **{len(pdf_meta_list)}개 파일 / 총 {total_uploaded_pages}페이지** → "
+                f"'2페이지씩 앞·뒷장 고정' 기준 예상 학생 수: **{est_2p}명**. "
+                f"(※ 만약 학생당 1장짜리 시험지라면 사이드바에서 **'🔍 AI 자동 감지'** 또는 **'📄 1페이지씩 단면 고정'**을 선택해 주세요!)"
+            )
+    except Exception:
+        pass
+
 st.markdown("<br>", unsafe_allow_html=True)
 
 # -----------------------------------------------------------------------------
@@ -468,23 +494,27 @@ if start_btn:
                         rubrics=merged_rubrics,
                         tone_style=tone_choice
                     )
+                    if not isinstance(g_info, dict):
+                        raise ValueError("응답 형식 오류")
                 except Exception as grade_err:
                     g_info = {
                         "과목": s_data.get("과목", ""),
                         "단원명": s_data.get("단원명", ""),
                         "답안요약_및_근거": f"채점 재시도 후 일시 오류 ({str(grade_err)[:50]})",
                         "등급": "보통",
-                        "평가의견": "학생의 성취 수준을 평가 기준에 따라 종합적으로 검토하였으며 꾸준한 학습 태도와 노력이 필요함.",
-                        "글자수": 58,
+                        "평가의견": "평가 기준에 따른 주요 학습 내용을 성실히 수행함. 문제 해결 과정을 차분히 점검하며 발전시켜 나간다면 한층 우수한 성취가 기대됨.",
+                        "글자수": 69,
                         "이름": s_data.get("이름", "미상"),
-                        "번호": s_data.get("번호", "미상"),
+                        "번호": s_data.get("번호", str(s_idx + 1)),
                         "반": s_data.get("반", "")
                     }
 
-                sub = s_data.get("과목") or g_info.get("과목") or "기타과목"
-                # 스캔 순번(1, 2, 3...)과 손글씨 번호 안전 결합
-                assigned_num = str(g_info.get("번호") or s_data.get("번호", str(s_idx + 1))).strip()
-                assigned_name = str(g_info.get("이름") or s_data.get("이름", f"학생_{assigned_num}")).strip()
+                raw_g_sub = str(g_info.get("과목", "") or "").strip()
+                if raw_g_sub in ("None", "null", "시험지 과목"):
+                    raw_g_sub = ""
+                sub = raw_g_sub or str(s_data.get("과목", "") or "").strip() or "기타과목"
+                assigned_num = str(g_info.get("번호") or s_data.get("번호") or str(s_idx + 1)).strip()
+                assigned_name = str(g_info.get("이름") or s_data.get("이름") or f"학생_{assigned_num}").strip()
 
                 rec = {
                     "번호": assigned_num,
@@ -496,7 +526,8 @@ if start_btn:
                     "등급": g_info.get("등급", "보통"),
                     "평가의견": g_info.get("평가의견", ""),
                     "글자수": g_info.get("글자수", len(g_info.get("평가의견", ""))),
-                    "student_key": s_data.get("student_key", "")
+                    "student_key": s_data.get("student_key", ""),
+                    "scan_order": s_idx + 1
                 }
                 return s_idx, rec
 
@@ -519,22 +550,21 @@ if start_btn:
                             unsafe_allow_html=True
                         )
 
-            # 혹시 누락된 레코드 정리
+            # 혹시 누락된 레코드 정리 (스캔한 문서 순서 그대로 유지)
             graded_list = [r for r in graded_list if r is not None]
 
-            # 번호 기준 정수 오름차순 정렬 (미상은 맨 뒤)
-            graded_list.sort(key=get_student_sort_key)
             st.session_state.graded_results = graded_list
+            st.session_state.grading_run_id += 1
 
             progress_bar.progress(1.0)
-            status_box.success(f"🎉 채점 및 평어 생성이 완료되었습니다! (총 {len(graded_list)}명 학생 채점 완료)")
+            status_box.success(f"🎉 채점 및 평어 생성이 완료되었습니다! (총 {len(exam_pages)}페이지 → {len(graded_list)}명 학생 채점 완료)")
 
         except Exception as ex:
-            # 부분 성공 데이터가 있다면 보존하여 화면에 표출
+            # 부분 성공 데이터가 있다면 스캔 순서 그대로 보존하여 화면에 표출
             valid_done = [r for r in graded_list if r is not None] if 'graded_list' in locals() else []
             if valid_done:
-                valid_done.sort(key=get_student_sort_key)
                 st.session_state.graded_results = valid_done
+                st.session_state.grading_run_id += 1
                 st.warning(f"⚠️ 일부 처리 중 알림: {str(ex)} (채점 완료된 {len(valid_done)}명 결과는 아래에 정상 보존되었습니다.)")
             else:
                 st.error(f"❌ 처리 중 오류가 발생했습니다: {str(ex)}")
@@ -564,8 +594,7 @@ if st.session_state.graded_results:
 
     for tab_idx, (subject_name, items) in enumerate(subject_map.items()):
         with tabs[tab_idx]:
-            # DataFrame 생성 및 정렬
-            items.sort(key=get_student_sort_key)
+            # DataFrame 생성 (스캔한 문서 순서 그대로 유지)
             df = pd.DataFrame(items)
 
             # 표시용 컬럼 정리
@@ -575,7 +604,7 @@ if st.session_state.graded_results:
 
             edited_df = st.data_editor(
                 df_display,
-                key=f"editor_{subject_name}_{tab_idx}",
+                key=f"editor_{st.session_state.grading_run_id}_{subject_name}_{tab_idx}",
                 column_config={
                     "번호": st.column_config.TextColumn("번호", width="small"),
                     "이름": st.column_config.TextColumn("이름", width="small"),
