@@ -1,0 +1,10 @@
+[server]
+address = "localhost"
+port = 8501
+headless = true
+enableCORS = false
+enableXsrfProtection = true
+maxUploadSize = 100
+
+[browser]
+gatherUsageStats = false

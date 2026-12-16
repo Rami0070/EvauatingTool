@@ -5,6 +5,19 @@ import openpyxl
 from openpyxl.styles import Font, Alignment, PatternFill, Border, Side
 from openpyxl.utils import get_column_letter
 
+FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+
+def sanitize_excel_value(val: Any) -> Any:
+    """
+    Excel 수식 인젝션(CWE-1236)을 방지하기 위해 수식으로 해석될 수 있는 선두 문자를 이스케이프합니다.
+    """
+    if not isinstance(val, str):
+        return val
+    stripped = val.lstrip(" \n")
+    if val.startswith(FORMULA_PREFIXES) or stripped.startswith(("=", "+", "-", "@")):
+        return "'" + val
+    return val
+
 def clean_sheet_name(raw_name: str, existing_names: List[str] = None) -> str:
     """
     Excel 시트명 제한 사항 처리:
@@ -138,7 +151,8 @@ def create_grading_excel(results: List[Dict[str, Any]]) -> bytes:
             ]
 
             for col_idx, val in enumerate(row_values, 1):
-                cell = ws.cell(row=row_idx, column=col_idx, value=val)
+                safe_val = sanitize_excel_value(val)
+                cell = ws.cell(row=row_idx, column=col_idx, value=safe_val)
                 cell.font = content_font
                 cell.border = grid_border
                 

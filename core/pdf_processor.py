@@ -1,7 +1,19 @@
 import io
+import os
+import re
 import pymupdf as fitz
 from PIL import Image, ImageEnhance, ImageOps
 from typing import List, Dict, Any
+
+MAX_RENDERED_SIDE = 3500
+MAX_PAGES_TOTAL = 300
+Image.MAX_IMAGE_PIXELS = 40_000_000  # 압축 폭탄(Decompression Bomb) 방지 상한
+
+def _sanitize_pdf_filename(raw_name: Any) -> str:
+    """파일명에서 경로 구분자·제어문자·줄바꿈을 제거하고 길이를 제한합니다."""
+    base = os.path.basename(str(raw_name or "document.pdf"))
+    cleaned = re.sub(r'[\x00-\x1f\x7f\[\]<>]', '_', base).strip()
+    return (cleaned[:80] or "document.pdf")
 
 def count_pdf_pages(pdf_files: List[Any]) -> List[Dict[str, Any]]:
     """
@@ -9,7 +21,7 @@ def count_pdf_pages(pdf_files: List[Any]) -> List[Dict[str, Any]]:
     """
     summary = []
     for uploaded_file in pdf_files:
-        filename = getattr(uploaded_file, "name", "document.pdf")
+        filename = _sanitize_pdf_filename(getattr(uploaded_file, "name", "document.pdf"))
         if hasattr(uploaded_file, "getvalue"):
             file_bytes = uploaded_file.getvalue()
         elif hasattr(uploaded_file, "read"):
@@ -56,47 +68,49 @@ def is_likely_blank_image(img: Image.Image, ink_threshold: int = 235, min_ink_ra
     dark_count = sum(1 for p in pixels if p < ink_threshold)
     return (dark_count / total) < min_ink_ratio
 
-def convert_pdf_to_images(pdf_bytes: bytes, dpi: int = 200) -> List[Image.Image]:
+def convert_pdf_to_images(pdf_bytes: bytes, dpi: int = 200, max_pages: int = MAX_PAGES_TOTAL) -> List[Image.Image]:
     """
     PDF 바이트 데이터를 받아 각 페이지를 고해상도 PIL Image 리스트로 변환합니다.
-    DPI 150~250 수준으로 손글씨 및 시각 자료(그래프, 그림 등) 판독성을 확보합니다.
+    과도한 용지 크기나 페이지 수로 인한 메모리 고갈(OOM)을 방지하기 위해 최대 해상도·페이지 상한을 적용합니다.
     """
+    safe_dpi = max(72, min(int(dpi), 300))
     images = []
     doc = fitz.open(stream=pdf_bytes, filetype="pdf")
     try:
+        if len(doc) > max_pages:
+            raise ValueError(f"PDF 페이지 수({len(doc)}쪽)가 안전 상한({max_pages}쪽)을 초과했습니다. 파일을 나누어 업로드해 주세요.")
         for page_index in range(len(doc)):
             page = doc[page_index]
-            pix = page.get_pixmap(dpi=dpi)
+            rect = page.rect
+            scale = safe_dpi / 72.0
+            max_dim_pt = max(rect.width, rect.height, 1.0)
+            if max_dim_pt * scale > MAX_RENDERED_SIDE:
+                scale = MAX_RENDERED_SIDE / max_dim_pt
+            pix = page.get_pixmap(matrix=fitz.Matrix(scale, scale))
             img = Image.open(io.BytesIO(pix.tobytes("png")))
             images.append(img.convert("RGB"))
     finally:
         doc.close()
     return images
 
-def convert_multiple_pdfs_to_page_items(pdf_files: List[Any], dpi: int = 200) -> List[Dict[str, Any]]:
+def convert_multiple_pdfs_to_page_items(pdf_files: List[Any], dpi: int = 200, max_total_pages: int = MAX_PAGES_TOTAL) -> List[Dict[str, Any]]:
     """
     여러 업로드된 PDF 파일들로부터 페이지별 이미지와 원본 정보를 추출합니다.
-    반환 구조:
-    [
-        {
-            "filename": 파일명,
-            "page_num": 페이지 번호(1부터 시작),
-            "image": PIL Image 객체
-        },
-        ...
-    ]
     """
     all_pages = []
     for uploaded_file in pdf_files:
-        filename = getattr(uploaded_file, "name", "document.pdf")
+        filename = _sanitize_pdf_filename(getattr(uploaded_file, "name", "document.pdf"))
         if hasattr(uploaded_file, "getvalue"):
             file_bytes = uploaded_file.getvalue()
         elif hasattr(uploaded_file, "read"):
             file_bytes = uploaded_file.read()
         else:
             file_bytes = uploaded_file
-            
-        imgs = convert_pdf_to_images(file_bytes, dpi=dpi)
+
+        remaining = max_total_pages - len(all_pages)
+        if remaining <= 0:
+            raise ValueError(f"전체 업로드 페이지 수가 안전 상한({max_total_pages}쪽)을 초과했습니다.")
+        imgs = convert_pdf_to_images(file_bytes, dpi=dpi, max_pages=remaining)
         for idx, img in enumerate(imgs):
             all_pages.append({
                 "filename": filename,

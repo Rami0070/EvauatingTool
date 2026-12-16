@@ -24,6 +24,7 @@ if os.path.exists(env_file):
 
 import streamlit as st
 import pandas as pd
+import html
 import json
 import time
 import re
@@ -40,7 +41,7 @@ importlib.reload(core.gemini_grader)
 importlib.reload(core.excel_exporter)
 
 from core.pdf_processor import convert_multiple_pdfs_to_page_items, count_pdf_pages
-from core.gemini_grader import GeminiGrader
+from core.gemini_grader import GeminiGrader, sanitize_error_message
 from core.excel_exporter import create_grading_excel
 
 # -----------------------------------------------------------------------------
@@ -249,13 +250,18 @@ with st.sidebar:
     st.markdown("### ⚙️ 시스템 설정")
     st.caption(f"초등학교 교사용 스마트 AI 평가 관리실 ({APP_VERSION})")
     
-    # Gemini API Key (환경변수 또는 .env 자동 연동)
-    gemini_key = st.text_input(
+    # Gemini API Key (.env 키는 서버 메모리에만 유지하고 브라우저 입력란에 평문 노출하지 않음)
+    _env_api_key = os.getenv("GEMINI_API_KEY", "").strip()
+    _custom_gemini_key = st.text_input(
         "🔑 Gemini API Key",
-        value=os.getenv("GEMINI_API_KEY", ""),
+        value="",
         type="password",
-        help="Google Gemini API 키가 기본 적용되어 있습니다. 필요한 경우 변경할 수 있습니다."
+        placeholder="기본 API 키(.env) 적용됨 — 변경 시에만 입력" if _env_api_key else "Google Gemini API 키를 입력하세요",
+        help="서버의 .env API 키는 브라우저로 전송되지 않고 안전하게 자동 연동됩니다. 다른 키를 사용할 때만 입력하세요."
     )
+    gemini_key = _custom_gemini_key.strip() or _env_api_key
+    if _env_api_key and not _custom_gemini_key.strip():
+        st.caption("🔒 기본 API 키(.env)가 서버 측에 안전하게 적용되어 있습니다.")
     
     # 모델 선택 (무료 쿼터 최적화)
     model_choice = st.selectbox(
@@ -311,7 +317,8 @@ with st.sidebar:
         <div style='background-color:#F1F8F3; padding:12px; border-radius:10px; font-size:0.85rem; color:#2E7D32;'>
         💡 <b>안내 사항</b><br>
         • PDF 페이지를 고해상도 이미지로 변환하여 Vision AI로 분석하므로 양식이 바뀌어도 파싱 오류가 없습니다.<br>
-        • 2페이지 시험지(뒷장)는 자동으로 앞 학생에 병합되어 종합 채점됩니다.
+        • 2페이지 시험지(뒷장)는 자동으로 앞 학생에 병합되어 종합 채점됩니다.<br>
+        • 채점 시 업로드한 시험지 이미지는 Google Gemini API로 전송되어 분석됩니다.
         </div>
         """,
         unsafe_allow_html=True
@@ -447,7 +454,10 @@ if start_btn:
 
             def step1_cb(pct, msg):
                 progress_bar.progress(0.1 + pct * 0.25)
-                status_box.markdown(f'<div class="step-chip"><b>Step 1/3</b> {msg}</div>', unsafe_allow_html=True)
+                status_box.markdown(
+                    f'<div class="step-chip"><b>Step 1/3</b> {html.escape(str(msg))}</div>',
+                    unsafe_allow_html=True
+                )
 
             merged_rubrics = grader.extract_and_merge_rubrics(plan_pages, rubric_pages, progress_callback=step1_cb)
             st.session_state.rubrics = merged_rubrics
@@ -465,7 +475,10 @@ if start_btn:
 
             def step2_cb(pct, msg):
                 progress_bar.progress(0.4 + pct * 0.2)
-                status_box.markdown(f'<div class="step-chip"><b>Step 2/3</b> {msg}</div>', unsafe_allow_html=True)
+                status_box.markdown(
+                    f'<div class="step-chip"><b>Step 2/3</b> {html.escape(str(msg))}</div>',
+                    unsafe_allow_html=True
+                )
 
             student_submissions = grader.group_student_exam_pages(
                 exam_pages,
@@ -497,10 +510,11 @@ if start_btn:
                     if not isinstance(g_info, dict):
                         raise ValueError("응답 형식 오류")
                 except Exception as grade_err:
+                    safe_err = sanitize_error_message(grade_err, max_len=60)
                     g_info = {
                         "과목": s_data.get("과목", ""),
                         "단원명": s_data.get("단원명", ""),
-                        "답안요약_및_근거": f"채점 재시도 후 일시 오류 ({str(grade_err)[:50]})",
+                        "답안요약_및_근거": f"채점 재시도 후 일시 오류 ({safe_err})",
                         "등급": "보통",
                         "평가의견": "평가 기준에 따른 주요 학습 내용을 성실히 수행함. 문제 해결 과정을 차분히 점검하며 발전시켜 나간다면 한층 우수한 성취가 기대됨.",
                         "글자수": 69,
@@ -545,8 +559,10 @@ if start_btn:
                         completed_students += 1
                         curr_pct = 0.6 + (completed_students / total_students) * 0.38
                         progress_bar.progress(min(curr_pct, 0.98))
+                        safe_name = html.escape(str(combined_record.get("이름", "학생")))
+                        safe_num = html.escape(str(combined_record.get("번호", "")))
                         status_box.markdown(
-                            f'<div class="step-chip"><b>Step 3/3</b> [{completed_students}/{total_students}] {combined_record.get("이름","학생")}({combined_record.get("번호","")}번) 채점 완료!</div>',
+                            f'<div class="step-chip"><b>Step 3/3</b> [{completed_students}/{total_students}] {safe_name}({safe_num}번) 채점 완료!</div>',
                             unsafe_allow_html=True
                         )
 
@@ -560,14 +576,15 @@ if start_btn:
             status_box.success(f"🎉 채점 및 평어 생성이 완료되었습니다! (총 {len(exam_pages)}페이지 → {len(graded_list)}명 학생 채점 완료)")
 
         except Exception as ex:
+            safe_ex = sanitize_error_message(ex)
             # 부분 성공 데이터가 있다면 스캔 순서 그대로 보존하여 화면에 표출
             valid_done = [r for r in graded_list if r is not None] if 'graded_list' in locals() else []
             if valid_done:
                 st.session_state.graded_results = valid_done
                 st.session_state.grading_run_id += 1
-                st.warning(f"⚠️ 일부 처리 중 알림: {str(ex)} (채점 완료된 {len(valid_done)}명 결과는 아래에 정상 보존되었습니다.)")
+                st.warning(f"⚠️ 일부 처리 중 알림: {safe_ex} (채점 완료된 {len(valid_done)}명 결과는 아래에 정상 보존되었습니다.)")
             else:
-                st.error(f"❌ 처리 중 오류가 발생했습니다: {str(ex)}")
+                st.error(f"❌ 처리 중 오류가 발생했습니다: {safe_ex}")
 
 # -----------------------------------------------------------------------------
 # 6. 결과 확인 및 실시간 데이터 수정(st.data_editor) & 엑셀 다운로드
@@ -662,8 +679,8 @@ if st.session_state.rubrics:
             
             crit = r.get("평가기준", {})
             c1, c2, c3, c4 = st.columns(4)
-            c1.markdown(f"<span class='grade-badge grade-vh'>매우잘함</span><br><small>{crit.get('매우잘함','')}</small>", unsafe_allow_html=True)
-            c2.markdown(f"<span class='grade-badge grade-hi'>잘함</span><br><small>{crit.get('잘함','')}</small>", unsafe_allow_html=True)
-            c3.markdown(f"<span class='grade-badge grade-md'>보통</span><br><small>{crit.get('보통','')}</small>", unsafe_allow_html=True)
-            c4.markdown(f"<span class='grade-badge grade-lo'>노력요함</span><br><small>{crit.get('노력요함','')}</small>", unsafe_allow_html=True)
+            c1.markdown(f"<span class='grade-badge grade-vh'>매우잘함</span><br><small>{html.escape(str(crit.get('매우잘함','')))}</small>", unsafe_allow_html=True)
+            c2.markdown(f"<span class='grade-badge grade-hi'>잘함</span><br><small>{html.escape(str(crit.get('잘함','')))}</small>", unsafe_allow_html=True)
+            c3.markdown(f"<span class='grade-badge grade-md'>보통</span><br><small>{html.escape(str(crit.get('보통','')))}</small>", unsafe_allow_html=True)
+            c4.markdown(f"<span class='grade-badge grade-lo'>노력요함</span><br><small>{html.escape(str(crit.get('노력요함','')))}</small>", unsafe_allow_html=True)
             st.markdown("---")
